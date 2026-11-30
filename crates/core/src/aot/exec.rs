@@ -93,6 +93,19 @@ pub struct AotInstance {
     /// Recycled shadow-stack slot base addresses (byte offsets into memory 0).
     /// Guarded so concurrent `invoke_shared` calls never share a slot.
     stack_slots: Mutex<Vec<u32>>,
+    /// Index of the module's TLS-base global (`__tls_base`), resolved at
+    /// instantiation. `None` when the module does not export per-thread TLS.
+    tls_base_global: Option<usize>,
+    /// Function index of the module's `__wasm_init_tls` export, when present.
+    tls_init: Option<u32>,
+    /// Per-invocation TLS block size in bytes (the module's `__tls_size`).
+    tls_size: u32,
+    /// Tie-break alignment from the module's `__tls_align` (block bases are
+    /// page aligned, which satisfies it for Rust modules).
+    tls_align: u32,
+    /// Recycled TLS-block base addresses (byte offsets into memory 0).
+    /// Guarded so concurrent `invoke_shared` calls never share a block.
+    tls_slots: Mutex<Vec<u32>>,
     _libcalls: Box<LibcallTable>,
     _dispatch: Box<AotDispatchState>,
     _store: SharedAotStore,
@@ -709,7 +722,18 @@ impl AotInstance {
             stack_pointer_global: None,
             stack_size: 0,
             stack_slots: Mutex::new(Vec::new()),
+            tls_base_global: None,
+            tls_init: None,
+            tls_size: 0,
+            tls_align: 1,
+            tls_slots: Mutex::new(Vec::new()),
         };
+
+        // Publish the instance's shared context address so `call_indirect`
+        // can route same-instance callees through the caller's per-invocation
+        // context. The box address is stable for the instance's lifetime.
+        let shared_ctx: *const VmCtx = instance.ctx.as_ref();
+        instance.ctx.shared_ctx = shared_ctx.cast();
 
         // Resolve the module's shadow-stack global. The artifact records the
         // index the compiler routed through the vmctx `stack_pointer` field
@@ -767,6 +791,52 @@ impl AotInstance {
                 .stack_size
                 .unwrap_or(reserved as usize)
                 .clamp(MIN_STACK_SIZE, MAX_STACK_SIZE);
+        }
+
+        // Resolve per-thread TLS. The artifact records the `__tls_base` global
+        // index; `__tls_size`, `__tls_align` and `__wasm_init_tls` are exports
+        // the guest's link step emits. A module with all three gets a private,
+        // zero-initialised TLS block per invocation; a module without them
+        // keeps the shared block (safe only for single-threaded entry).
+        let tls_base_global = module.tls_base_global.or_else(|| {
+            instance
+                .exports
+                .iter()
+                .find_map(|export| match &export.kind {
+                    ExportKind::Global(index) if export.name == "__tls_base" => Some(*index),
+                    _ => None,
+                })
+        });
+        if tls_base_global.is_some() {
+            let global_u32 = |name: &str| -> Option<u32> {
+                instance
+                    .exports
+                    .iter()
+                    .find_map(|export| match &export.kind {
+                        ExportKind::Global(index) if export.name == name => {
+                            let cell = *index as usize * GLOBAL_CELL_SIZE;
+                            instance._globals.get(cell..cell + 4).map(|bytes| {
+                                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                            })
+                        }
+                        _ => None,
+                    })
+            };
+            let tls_size = global_u32("__tls_size").unwrap_or(0);
+            let tls_align = global_u32("__tls_align").unwrap_or(1).max(1);
+            let tls_init = instance
+                .exports
+                .iter()
+                .find_map(|export| match &export.kind {
+                    ExportKind::Func(index) if export.name == "__wasm_init_tls" => Some(*index),
+                    _ => None,
+                });
+            if tls_size > 0 && tls_init.is_some() {
+                instance.tls_base_global = tls_base_global.map(|index| index as usize);
+                instance.tls_init = tls_init;
+                instance.tls_size = tls_size;
+                instance.tls_align = tls_align;
+            }
         }
 
         // Run the start function, if any, after the instance is fully wired.
@@ -1031,27 +1101,57 @@ impl AotInstance {
         let mut context = *self.ctx.as_ref();
         context.stack_limit = traps::thread_stack_limit(MAX_WASM_STACK);
 
-        if self.stack_pointer_global.is_none() {
-            // No shadow stack: shared globals and stack pointer, as before.
-            return self.invoke_with_local_meter(func_idx, args, &context);
-        }
-
         // Reserve a private stack slot and point this invocation's stack
         // pointer at it. The slot is carved from the committed memory (see
         // `acquire_stack_slot`) with a PROT_NONE guard page at its bottom, so
         // a stack overflow traps `MemoryOutOfBounds` instead of silently
         // clobbering the guest heap below; the stack top is kept a small
         // guard below the slot's end so accesses at the entry stack pointer
-        // stay inside the memory's addressable bound.
-        let slot_base = self.acquire_stack_slot()?;
-        let stack_top = slot_base
-            .wrapping_add(self.slot_total_bytes())
-            .wrapping_sub(STACK_TOP_GUARD);
-        context.stack_pointer = stack_top;
+        // stay inside the memory's addressable bound. A module without a
+        // shadow stack keeps the shared stack pointer (safe only for
+        // single-threaded entry).
+        let slot_base = if self.stack_pointer_global.is_some() {
+            let base = self.acquire_stack_slot()?;
+            context.stack_pointer = base
+                .wrapping_add(self.slot_total_bytes())
+                .wrapping_sub(STACK_TOP_GUARD);
+            Some(base)
+        } else {
+            None
+        };
+
+        // Per-invocation TLS: a private zeroed block initialised by the
+        // module's `__wasm_init_tls`, so concurrent workers never share one
+        // thread-local block. This is independent of the shadow stack: a
+        // module may have TLS without a routed stack pointer.
+        let tls_base = if self.tls_init.is_some() {
+            let base = self.acquire_tls_block()?;
+            context.tls_base = base;
+            if let Some(init) = self.tls_init {
+                let initialized =
+                    self.invoke_with_local_meter(init, &[WasmValue::I32(base as i32)], &context);
+                if let Err(error) = initialized {
+                    self.release_tls_block(base);
+                    if let Some(slot) = slot_base {
+                        self.release_stack_slot(slot);
+                    }
+                    return Err(error);
+                }
+            }
+            context.tls_base = base;
+            Some(base)
+        } else {
+            None
+        };
 
         let result = self.invoke_with_local_meter(func_idx, args, &context);
 
-        self.release_stack_slot(slot_base);
+        if let Some(base) = tls_base {
+            self.release_tls_block(base);
+        }
+        if let Some(slot) = slot_base {
+            self.release_stack_slot(slot);
+        }
         result
     }
 
@@ -1152,6 +1252,59 @@ impl AotInstance {
     /// Returns a shadow-stack slot to the free list for reuse.
     fn release_stack_slot(&self, base: u32) {
         if let Ok(mut slots) = self.stack_slots.lock() {
+            slots.push(base);
+        }
+    }
+
+    /// Bytes reserved for one private TLS block (page-rounded, page-aligned).
+    fn tls_block_bytes(&self) -> u32 {
+        let page = crate::memory::PAGE_SIZE_BYTES;
+        self.tls_size.max(1).div_ceil(page).saturating_mul(page)
+    }
+
+    /// Acquires a zeroed private TLS block, growing memory 0 when the free
+    /// list is empty. The guest's `__wasm_init_tls` then copies `.tdata` in;
+    /// the rest stays zero, matching a freshly created thread's TLS.
+    fn acquire_tls_block(&self) -> Result<u32> {
+        debug_assert!(
+            self.tls_align <= crate::memory::PAGE_SIZE_BYTES,
+            "TLS alignment {} exceeds the page-aligned block size",
+            self.tls_align
+        );
+        if let Some(base) = self.tls_slots.lock().map_err(|_| poisoned_lock())?.pop() {
+            self.zero_tls_block(base)?;
+            return Ok(base);
+        }
+        let memory = self
+            ._memories
+            .first()
+            .ok_or_else(|| WasmError::Runtime("no memory for TLS block".to_string()))?
+            .clone();
+        let pages = self.tls_block_bytes() / crate::memory::PAGE_SIZE_BYTES;
+        let old_pages = memory.lock().map_err(|_| poisoned_lock())?.grow(pages)?;
+        let base = old_pages.wrapping_mul(crate::memory::PAGE_SIZE_BYTES);
+        self.zero_tls_block(base)?;
+        Ok(base)
+    }
+
+    /// Zeroes an acquired TLS block so `.tbss` and lazy-init flags start clean.
+    fn zero_tls_block(&self, base: u32) -> Result<()> {
+        let zeros = vec![0u8; self.tls_block_bytes() as usize];
+        let memory = self
+            ._memories
+            .first()
+            .ok_or_else(|| WasmError::Runtime("no memory for TLS block".to_string()))?
+            .clone();
+        memory
+            .lock()
+            .map_err(|_| poisoned_lock())?
+            .write(base, &zeros)?;
+        Ok(())
+    }
+
+    /// Returns a TLS block to the free list for reuse.
+    fn release_tls_block(&self, base: u32) {
+        if let Ok(mut slots) = self.tls_slots.lock() {
             slots.push(base);
         }
     }

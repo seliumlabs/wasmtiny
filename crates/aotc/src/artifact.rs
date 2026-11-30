@@ -55,7 +55,16 @@ use crate::{
 /// v3: the vmctx gained a `meter` field (a `*const MeterCells`) and compiled
 /// code charges size-weighted fuel at function entry and each loop back-edge.
 /// Existing v2 artifacts are refused by the loader and must be regenerated.
-pub const ABI_VERSION: u32 = 3;
+///
+/// v4: the vmctx gained a `tls_base` field, and the artifact records the
+/// module's `__tls_base` global index in [`SECTION_TLS_BASE`] so concurrent
+/// invocations can point at private TLS blocks. Existing v3 artifacts are
+/// refused by the loader and must be regenerated.
+///
+/// v5: the vmctx gained a `shared_ctx` self-pointer so `call_indirect` routes
+/// same-instance callees through the caller's per-invocation context (private
+/// stack and TLS). Existing v4 artifacts are refused.
+pub const ABI_VERSION: u32 = 5;
 /// Endianness marker: little-endian.
 pub const ENDIANNESS_LITTLE: u32 = 0;
 /// Export kinds (wasm external-kind values).
@@ -114,6 +123,9 @@ pub const SECTION_MEMORIES: u32 = 4;
 /// The shadow-stack pointer global index (`u32::MAX` when the module has
 /// none). Added in ABI v2.
 pub const SECTION_STACK_POINTER: u32 = 14;
+/// The TLS-base global index (`u32::MAX` when the module has none). Added in
+/// ABI v4.
+pub const SECTION_TLS_BASE: u32 = 15;
 pub const SECTION_START: u32 = 12;
 pub const SECTION_TABLES: u32 = 5;
 /// Section identifiers.
@@ -245,6 +257,7 @@ pub fn write_artifact(compiled: &CompiledModule) -> Vec<u8> {
         SECTION_STACK_POINTER,
         &section_stack_pointer(compiled),
     );
+    write_section(&mut out, SECTION_TLS_BASE, &section_tls_base(compiled));
 
     // Integrity section: `scheme | key_id_len | key_id | digest`. The digest
     // covers *every* byte preceding the digest itself — the whole artifact
@@ -625,6 +638,15 @@ fn section_memories(info: &ModuleInfo) -> Vec<u8> {
 fn section_stack_pointer(compiled: &CompiledModule) -> Vec<u8> {
     let mut out = Vec::new();
     push_u32(&mut out, compiled.stack_pointer_global.unwrap_or(u32::MAX));
+    out
+}
+
+/// The TLS-base global index: `u32::MAX` when the module has no per-thread
+/// TLS block. The runtime gives each concurrent invocation a private TLS
+/// block only when this is present.
+fn section_tls_base(compiled: &CompiledModule) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32(&mut out, compiled.tls_base_global.unwrap_or(u32::MAX));
     out
 }
 

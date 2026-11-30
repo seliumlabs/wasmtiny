@@ -515,6 +515,77 @@ fn instance_options_override_stack_size() {
     b.join().expect("thread B survives");
 }
 
+/// Each concurrent invocation gets its own TLS block: `__tls_base` is routed
+/// through the per-invocation vmctx, and `__wasm_init_tls` initialises a
+/// private zeroed block. Two threads writing and re-reading their own
+/// thread-local slot must never observe each other's value.
+#[test]
+fn concurrent_invocations_get_private_tls_blocks() {
+    let source = r#"(module
+      (type $t (func (param i32) (result i32)))
+      (memory 1 16)
+      (table 1 funcref)
+      (elem (i32.const 0) $tls_store)
+      (global $__tls_base (mut i32) (i32.const 0))
+      (global $__tls_size i32 (i32.const 16))
+      (global $__tls_align i32 (i32.const 8))
+      (export "__tls_base" (global $__tls_base))
+      (export "__tls_size" (global $__tls_size))
+      (export "__tls_align" (global $__tls_align))
+      (func $init (param i32)
+        (global.set $__tls_base (local.get 0))
+        (i32.store (local.get 0) (i32.const 0)))
+      (export "__wasm_init_tls" (func $init))
+      (func $tls_store (type $t) (param i32) (result i32)
+        (local $base i32)
+        (local $i i32)
+        (local.set $base (global.get $__tls_base))
+        (i32.store (local.get $base) (local.get 0))
+        (block $done
+          (loop $l
+            (local.get $i)
+            (i32.const 200000)
+            (i32.ge_u)
+            (br_if $done)
+            (local.get $i)
+            (i32.const 1)
+            (i32.add)
+            (local.set $i)
+            (br $l)))
+        (i32.load (local.get $base)))
+      (func (export "tls_roundtrip") (param i32) (result i32)
+        (call_indirect (type $t) (local.get 0) (i32.const 0))))"#;
+
+    let module = load(source);
+    assert_eq!(
+        module.tls_base_global,
+        Some(0),
+        "the compiler must record the routed __tls_base global"
+    );
+    let instance = Arc::new(AotInstance::new(&module).expect("instantiation succeeds"));
+    for run in 0..20 {
+        let a = {
+            let instance = instance.clone();
+            std::thread::spawn(move || instance.invoke_shared(2, &[WasmValue::I32(0x1111)]))
+        };
+        let b = {
+            let instance = instance.clone();
+            std::thread::spawn(move || instance.invoke_shared(2, &[WasmValue::I32(0x2222)]))
+        };
+
+        assert_eq!(
+            a.join().expect("A survives").expect("A round trip"),
+            vec![WasmValue::I32(0x1111)],
+            "run {run}: A must read its own TLS value"
+        );
+        assert_eq!(
+            b.join().expect("B survives").expect("B round trip"),
+            vec![WasmValue::I32(0x2222)],
+            "run {run}: B must read its own TLS value"
+        );
+    }
+}
+
 fn instantiate(source: &str) -> Arc<AotInstance> {
     Arc::new(AotInstance::new(&load(source)).expect("instantiation succeeds"))
 }

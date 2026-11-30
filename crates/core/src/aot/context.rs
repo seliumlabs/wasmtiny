@@ -106,25 +106,25 @@ pub struct FuncDesc {
 ///   `dispatch` and `refs` pointers as the shared context.
 ///
 /// Note that `call_indirect` and imported-function calls load the callee's
-/// context from its [`FuncDesc`] — the *shared* context for this instance's
-/// own functions — so only direct same-module calls propagate the
-/// per-invocation fields. That is deliberate: a callee's context must identify
-/// the instance that owns it, and for cross-instance calls that instance is a
-/// different one. The consequences are bounded and documented: an
-/// indirect callee's fuel lands in the shared instance meter (correctly
-/// attributed, just not on a private cache line), and indirect-callee stack
-/// overflow relies on the thread's guard page rather than the entry check.
+/// context from its [`FuncDesc`]. The compiled call compares that pointer with
+/// the caller's `shared_ctx`: a **same-instance** callee is invoked with the
+/// caller's per-invocation context (private stack, TLS base, stack limit and
+/// fuel cell), while a **cross-instance** callee keeps the context named by
+/// its descriptor (its globals, memory and stack belong to another instance).
 ///
 /// A rustc-compiled module uses the `__stack_pointer` shadow-stack global for
 /// every frame; the per-invocation stack slot above is what lets several host
 /// threads enter one instance without overlapping frames. Modules that also
-/// use `__tls_base` (real per-thread TLS) need an engine-side per-thread TLS
-/// block with `__wasm_init_tls`, which is not implemented; without it a
-/// `__tls_base`-relative thread-local is shared across invocations. Tests
-/// pinning this contract live in `crates/aotc/tests/concurrency.rs`
+/// export `__tls_base` (real per-thread TLS) get a private, zeroed TLS block
+/// per invocation, initialised by the module's `__wasm_init_tls` with
+/// `__tls_size`/`__tls_align`; the `tls_base` field carries the block address
+/// for the invocation. Without those exports a `__tls_base`-relative
+/// thread-local stays shared across invocations (single-threaded entry only).
+/// Tests pinning this contract live in `crates/aotc/tests/concurrency.rs`
 /// (`concurrent_mutable_global_access_is_correct`,
-/// `concurrent_invocations_share_mutable_globals`, and
-/// `shadow_stack_is_per_invocation`).
+/// `concurrent_invocations_share_mutable_globals`,
+/// `shadow_stack_is_per_invocation`, and
+/// `concurrent_invocations_get_private_tls_blocks`).
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct VmCtx {
@@ -162,6 +162,17 @@ pub struct VmCtx {
     /// invocation-local cell instead (see the struct docs). Either way the
     /// pointee is a `MeterCells` and outlives the native calls that reach it.
     pub meter: *const MeterCells,
+    /// The TLS-base pointer. Compiled `__tls_base` `global.get`/`global.set`
+    /// read/write this field; per-invocation on the concurrent path, pointing
+    /// at a private, zeroed TLS block that `__wasm_init_tls` initialised. It
+    /// is the module's initial value on the shared context.
+    pub tls_base: u32,
+    /// Pointer to this instance's *shared* context (the one stored in every
+    /// same-instance [`FuncDesc`]). `call_indirect` compares a callee's
+    /// context against this: a same-instance callee inherits the caller's
+    /// per-invocation context (stack pointer, TLS base, fuel cell), while a
+    /// cross-instance callee keeps its own.
+    pub shared_ctx: *const u8,
 }
 
 // SAFETY: `FuncDesc` stores raw pointers into instance-owned code/images that
@@ -191,6 +202,8 @@ impl VmCtx {
             refs: dangling.cast(),
             stack_pointer: 0,
             meter: dangling.cast(),
+            tls_base: 0,
+            shared_ctx: std::ptr::null(),
         }
     }
 }

@@ -15,7 +15,16 @@ use crate::runtime::TrapCode;
 /// v3: the vmctx gained a `meter` field (`*const MeterCells`) and compiled
 /// code charges size-weighted fuel at function entry and each loop back-edge.
 /// v2 artifacts are refused; regenerate them with the matching compiler.
-pub const ABI_VERSION: u32 = 3;
+///
+/// v4: the vmctx gained a `tls_base` field and the artifact carries the
+/// module's `__tls_base` global index in [`SECTION_TLS_BASE`], so concurrent
+/// invocations get private TLS blocks. v3 artifacts are refused; regenerate
+/// them with the matching compiler.
+///
+/// v5: the vmctx gained a `shared_ctx` self-pointer so `call_indirect` routes
+/// same-instance callees through the caller's per-invocation context. v4
+/// artifacts are refused; regenerate them with the matching compiler.
+pub const ABI_VERSION: u32 = 5;
 /// Little-endian marker.
 pub const ENDIANNESS_LITTLE: u32 = 0;
 /// Export kinds (wasm external-kind values).
@@ -50,6 +59,9 @@ pub const SECTION_INTEGRITY: u32 = 13;
 pub const SECTION_MEMORIES: u32 = 4;
 /// Shadow-stack pointer global index (`u32::MAX` = none). ABI v2.
 pub const SECTION_STACK_POINTER: u32 = 14;
+/// The TLS-base global index (`u32::MAX` when the module has none). Added in
+/// ABI v4.
+pub const SECTION_TLS_BASE: u32 = 15;
 pub const SECTION_START: u32 = 12;
 pub const SECTION_TABLES: u32 = 5;
 /// Section identifiers.

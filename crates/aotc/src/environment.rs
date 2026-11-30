@@ -101,6 +101,10 @@ pub const USER_TRAP_UNREACHABLE: u8 = 1;
 ///  88: meter       — pointer to the instance's `MeterCells` (see
 ///                    `MeterCellsOffsets`). Compiled code charges fuel through
 ///                    it at function entry and each loop back-edge.
+///  96: tls_base    — u32: the thread-local base. Compiled
+///                    `global.get`/`global.set` of the module's `__tls_base`
+///                    global read/write this field, so each concurrent
+///                    invocation points at its own TLS block.
 /// ```
 pub struct VmCtxOffsets;
 
@@ -404,6 +408,15 @@ impl VmCtxOffsets {
     /// invocation-local cells (the runtime drains those into the authoritative
     /// meter), which is transparent to the emitted charge.
     pub const METER: i32 = 88;
+    /// The TLS-base pointer (u32). Compiled `global.get`/`global.set` of the
+    /// module's `__tls_base` global read/write this field directly, so each
+    /// concurrent invocation can point at its own TLS block (see the runtime
+    /// `VmCtx` docs).
+    pub const TLS_BASE: i32 = 96;
+    /// Pointer to the instance's shared context (see the runtime `VmCtx`
+    /// docs): `call_indirect` compares a callee's context against it so a
+    /// same-instance callee inherits the caller's per-invocation context.
+    pub const SHARED_CTX: i32 = 104;
 }
 
 impl LibCallOffsets {
@@ -548,6 +561,23 @@ impl ModuleInfo {
         self.global_exports
             .iter()
             .find(|(_, name)| name == "__stack_pointer")
+            .map(|(index, _)| *index)
+    }
+
+    /// Whether `index` is the module's TLS-base global (`__tls_base`). The
+    /// compiler routes this global's `get`/`set` through the vmctx `tls_base`
+    /// field so each concurrent invocation can point at its own TLS block.
+    pub fn is_tls_base(&self, index: GlobalIndex) -> bool {
+        self.global_exports
+            .iter()
+            .any(|(exported, name)| *exported == index && name == "__tls_base")
+    }
+
+    /// The module's TLS-base global index, when it exports `__tls_base`.
+    pub fn tls_base(&self) -> Option<GlobalIndex> {
+        self.global_exports
+            .iter()
+            .find(|(_, name)| name == "__tls_base")
             .map(|(index, _)| *index)
     }
 }
@@ -765,6 +795,15 @@ impl<'info> FuncEnv<'info> {
             return Ok(GlobalVar {
                 base: self.vmctx_value(builder.func),
                 offset: Offset32::new(VmCtxOffsets::STACK_POINTER),
+                ty: types::I32,
+            });
+        }
+        if ty == types::I32 && self.mod_info.is_tls_base(index) {
+            // The TLS base is per invocation for the same reason: concurrent
+            // workers must not share one thread-local block.
+            return Ok(GlobalVar {
+                base: self.vmctx_value(builder.func),
+                offset: Offset32::new(VmCtxOffsets::TLS_BASE),
                 ty: types::I32,
             });
         }
@@ -1061,6 +1100,24 @@ impl<'info> FuncEnv<'info> {
                 .ins()
                 .load(pointer_type, flags, slot_ptr, FuncDescOffsets::VMCTX);
 
+        // Same-instance callees inherit the caller's per-invocation context so
+        // the private shadow stack, TLS base, stack limit and fuel cell
+        // propagate through indirect calls. Cross-instance callees keep their
+        // own context (their globals, memory and stack belong to another
+        // instance).
+        let current_vmctx = self.vmctx_value(builder.func);
+        let shared_ctx =
+            builder
+                .ins()
+                .load(pointer_type, flags, current_vmctx, VmCtxOffsets::SHARED_CTX);
+        let same_instance =
+            builder
+                .ins()
+                .icmp(ir::condcodes::IntCC::Equal, callee_vmctx, shared_ctx);
+        let effective_vmctx = builder
+            .ins()
+            .select(same_instance, current_vmctx, callee_vmctx);
+
         // Dynamic signature check: `store_funcs[handle].type_id` must equal the
         // canonical id of the expected signature (from `vmctx.type_ids`).
         let actual_type_id =
@@ -1082,7 +1139,7 @@ impl<'info> FuncEnv<'info> {
             .trapnz(mismatch, user_trap(USER_TRAP_BAD_SIGNATURE));
 
         let mut args: Vec<Value> = Vec::with_capacity(call_args.len() + 1);
-        args.push(callee_vmctx);
+        args.push(effective_vmctx);
         args.extend_from_slice(call_args);
 
         Ok(Some(builder.ins().call_indirect(sig_ref, func_ptr, &args)))

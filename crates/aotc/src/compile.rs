@@ -63,10 +63,14 @@ pub struct CompiledModule {
     /// Trap sites (absolute code-image offsets) outside wasm functions —
     /// entry trampolines and host-call stubs.
     pub extra_traps: Vec<(u32, TrapCode)>,
-    /// The module's shadow-stack pointer global index (`__stack_pointer`),
-    /// resolved from the compiler config override or the export directory.
-    /// `None` when the module has no shadow stack.
+    /// The shadow-stack pointer global index (`__stack_pointer`), resolved
+    /// from the compiler config override or the export directory. `None` when
+    /// the module has no shadow stack.
     pub stack_pointer_global: Option<u32>,
+    /// The thread-local-storage base global index (`__tls_base`), resolved
+    /// from the export directory. `None` when the module has no per-thread
+    /// TLS block.
+    pub tls_base_global: Option<u32>,
     /// The linked code image containing the assembled code for all functions.
     pub code_image: Vec<u8>,
 }
@@ -392,6 +396,7 @@ pub fn compile_module(wasm: &[u8], config: &CompilerConfig) -> CompileResult<Com
             .shadow_stack_pointer()
             .map(|index| index.as_u32())
     });
+    let tls_base_global = translator.info.tls_base().map(|index| index.as_u32());
 
     Ok(CompiledModule {
         target: config.target.clone(),
@@ -400,6 +405,7 @@ pub fn compile_module(wasm: &[u8], config: &CompilerConfig) -> CompileResult<Com
         func_import_stub_offsets,
         extra_traps,
         stack_pointer_global,
+        tls_base_global,
         code_image,
     })
 }

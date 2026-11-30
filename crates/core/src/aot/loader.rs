@@ -96,6 +96,9 @@ pub struct AotModule {
     /// stack (or the section is absent — the runtime then falls back to
     /// export-based detection).
     pub stack_pointer_global: Option<u32>,
+    /// The module's TLS-base global index (`__tls_base`), when the artifact
+    /// declares one. `None` when the module has no per-thread TLS block.
+    pub tls_base_global: Option<u32>,
     /// The finish-linked machine-code image.
     pub code_image: Vec<u8>,
 }
@@ -171,6 +174,7 @@ impl AotLoader {
             func_import_stub_offsets: Vec::new(),
             start: None,
             stack_pointer_global: None,
+            tls_base_global: None,
             code_image: Vec::new(),
         };
         let mut seen = std::collections::HashSet::new();
@@ -507,6 +511,10 @@ fn parse_section(id: u32, payload: &[u8], module: &mut AotModule) -> Result<()> 
             let value = reader.read_u32()?;
             module.stack_pointer_global = if value == u32::MAX { None } else { Some(value) };
         }
+        format::SECTION_TLS_BASE => {
+            let value = reader.read_u32()?;
+            module.tls_base_global = if value == u32::MAX { None } else { Some(value) };
+        }
         format::SECTION_FUNCTION_MAP => {
             let count = reader.read_count(24)?;
             for _ in 0..count {
@@ -727,6 +735,14 @@ fn validate_indices(module: &AotModule) -> Result<()> {
         return Err(load_error(format!(
             "stack-pointer global index {stack_pointer} outside the module's global index \
              space ({total_globals} globals)"
+        )));
+    }
+    if let Some(tls_base) = module.tls_base_global
+        && tls_base >= total_globals
+    {
+        return Err(load_error(format!(
+            "TLS-base global index {tls_base} outside the module's global index space \
+             ({total_globals} globals)"
         )));
     }
 

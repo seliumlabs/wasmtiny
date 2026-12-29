@@ -822,7 +822,7 @@ impl Memory {
     /// The new range is made writable before the previous one is revoked, so
     /// a writer never faults in the gap between the two. If revoking fails,
     /// the previous range is restored and the error returned.
-    pub(crate) fn protect_shared_region(
+    pub fn protect_shared_region(
         &mut self,
         region_id: SharedRegionId,
         writable: Option<WritableRange>,

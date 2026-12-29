@@ -19,7 +19,7 @@
 //! - Write: `memory.write(offset, data)`
 //! - Grow: `memory.grow(pages)`
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use parking_lot::RwLock;
 
@@ -49,6 +49,22 @@ pub const MAX_PAGES: u32 = 65536;
 /// Constant `PAGE_SIZE_BYTES`.
 pub const PAGE_SIZE_BYTES: u32 = 65536;
 
+/// The host operating system's page size in bytes.
+///
+/// Page protection works in units of this size, so a caller naming a
+/// writable range of a shared mapping aligns it to this, and the engine
+/// validates it against it. It is a host fact and is usually smaller than the
+/// 64 KiB WebAssembly page.
+pub fn os_page_size() -> usize {
+    static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions; it reads a
+        // system constant.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(size).unwrap_or(PAGE_SIZE_BYTES as usize)
+    })
+}
+
 /// A registered waiter to park on, resolved while holding the memory lock.
 ///
 /// The registry owns the waiter references (and, for shared ranges, the
@@ -73,6 +89,13 @@ pub enum RegionProt {
     ReadOnly,
 }
 
+/// The bytes of a shared mapping that a read-only mapping lets the guest
+/// write: offsets from the start of the mapping.
+///
+/// Both ends must be aligned to [`os_page_size`]; see
+/// [`Memory::map_shared_region`](crate::memory::Memory::map_shared_region).
+pub type WritableRange = Range<u32>;
+
 /// A shared page range mapped into guest linear memory.
 #[derive(Debug, Clone)]
 pub struct SharedRange {
@@ -84,8 +107,9 @@ pub struct SharedRange {
     pub len: u32,
     /// Protection level.
     pub prot: RegionProt,
-    /// Which page within the range is writable by this consumer (if any).
-    pub reader_slot: Option<u32>,
+    /// The bytes within this shared range that a read-only mapping lets this
+    /// guest write (if any): a range of host pages, which nothing else shares.
+    pub writable: Option<WritableRange>,
     /// Base pointer of the region's host mapping. Used for Stage 2 platform
     /// wake emission (`region.ptr() + offset`); not valid for data access
     /// by the guest (the guest accesses via its own mapping).
@@ -438,12 +462,12 @@ impl Memory {
 
             // Check for overlap
             if access_start < range_end && range_start < access_end {
-                // There is an overlap with a read-only range.
-                // But if the overlap is entirely within the reader_slot page, allow it.
-                if let Some(slot) = range.reader_slot {
-                    let slot_start = range_start + (slot as u64) * PAGE_SIZE_BYTES as u64;
-                    let slot_end = slot_start + PAGE_SIZE_BYTES as u64;
-                    if access_start >= slot_start && access_end <= slot_end {
+                // There is an overlap with a read-only range. But if the
+                // overlap lies entirely in the range's writable bytes, allow it.
+                if let Some(writable) = &range.writable {
+                    let writable_start = range_start + writable.start as u64;
+                    let writable_end = range_start + writable.end as u64;
+                    if access_start >= writable_start && access_end <= writable_end {
                         continue;
                     }
                 }
@@ -610,6 +634,11 @@ impl Memory {
     /// reserved virtual address range. Writes through any attached guest are
     /// immediately visible to all other guests attached to the same region.
     ///
+    /// A read-only mapping may name a `writable` range of host pages, which
+    /// stays writable while the rest of the mapping is read-only. The range
+    /// must be aligned to [`os_page_size`] and lie inside the region; it is
+    /// validated before any mapping work, so a refusal maps nothing.
+    ///
     /// Returns the page offset where the shared region was mapped.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn map_shared_region(
@@ -618,25 +647,21 @@ impl Memory {
         region_len: usize,
         region_id: SharedRegionId,
         prot: RegionProt,
-        reader_slot: Option<u32>,
+        writable: Option<WritableRange>,
         region_ptr: *mut u8,
         waiters: crate::runtime::WaiterMap,
     ) -> Result<u32> {
         let page_size = PAGE_SIZE_BYTES as usize;
 
-        // Validate reader_slot before doing any mapping work.
-        if let Some(slot) = reader_slot {
-            let slot_byte_end = (slot as usize + 1) * page_size;
-            if slot_byte_end > region_len {
-                return Err(WasmError::Runtime(format!(
-                    "reader_slot {} (byte range [{}, {})) is out of range \
-                     for shared region of {} bytes",
-                    slot,
-                    slot as usize * page_size,
-                    slot_byte_end,
-                    region_len,
-                )));
+        // Validate the writable range before doing any mapping work.
+        if let Some(writable) = &writable {
+            if prot != RegionProt::ReadOnly {
+                return Err(WasmError::Runtime(
+                    "a writable range is only meaningful on a read-only mapping of a shared region"
+                        .to_string(),
+                ));
             }
+            check_writable_range(writable, region_len)?;
         }
 
         // Reject duplicate attach
@@ -686,30 +711,27 @@ impl Memory {
             )));
         }
 
-        // Apply per-page protection with rollback on failure.
-        if let Some(slot) = reader_slot {
-            if prot == RegionProt::ReadOnly {
-                if let Err(e) = mprotect_range(target_ptr, region_len, libc::PROT_READ) {
-                    unsafe { libc::munmap(target_ptr as *mut libc::c_void, region_len) };
-                    self.next_shared_offset += region_len_aligned;
-                    return Err(e);
-                }
-                let slot_offset = (slot as usize) * page_size;
-                let slot_ptr = unsafe { target_ptr.add(slot_offset) };
-                if let Err(e) =
-                    mprotect_range(slot_ptr, page_size, libc::PROT_READ | libc::PROT_WRITE)
-                {
-                    unsafe { libc::munmap(target_ptr as *mut libc::c_void, region_len) };
-                    self.next_shared_offset += region_len_aligned;
-                    return Err(e);
-                }
+        // Apply protection with rollback on failure: a read-only mapping is
+        // made read-only as a whole, then its writable range is punched.
+        if prot == RegionProt::ReadOnly {
+            let protected =
+                mprotect_range(target_ptr, region_len, libc::PROT_READ).and_then(|()| {
+                    writable.as_ref().map_or(Ok(()), |writable| {
+                        // SAFETY: the writable range was validated to lie
+                        // within the region.
+                        let start = unsafe { target_ptr.add(writable.start as usize) };
+                        mprotect_range(
+                            start,
+                            writable_len(writable),
+                            libc::PROT_READ | libc::PROT_WRITE,
+                        )
+                    })
+                });
+            if let Err(e) = protected {
+                unsafe { libc::munmap(target_ptr as *mut libc::c_void, region_len) };
+                self.next_shared_offset += region_len_aligned;
+                return Err(e);
             }
-        } else if prot == RegionProt::ReadOnly
-            && let Err(e) = mprotect_range(target_ptr, region_len, libc::PROT_READ)
-        {
-            unsafe { libc::munmap(target_ptr as *mut libc::c_void, region_len) };
-            self.next_shared_offset += region_len_aligned;
-            return Err(e);
         }
 
         self.shared_ranges.push(SharedRange {
@@ -717,7 +739,7 @@ impl Memory {
             region_id,
             len: region_len as u32,
             prot,
-            reader_slot,
+            writable,
             region_ptr,
             waiters,
         });
@@ -785,6 +807,112 @@ impl Memory {
         // Remove from tracking.
         self.shared_ranges.retain(|r| r.region_id != region_id);
 
+        Ok(())
+    }
+
+    /// Changes which bytes of an attached read-only shared region this memory
+    /// may write, in place.
+    ///
+    /// The engine refuses a second attach of the same region, so this is the
+    /// only way to grant or revoke write access after the attach: a reader
+    /// that gains strength later, or releases it. `None` makes the whole
+    /// mapping read-only. The new range is validated against the region
+    /// before anything changes.
+    ///
+    /// The new range is made writable before the previous one is revoked, so
+    /// a writer never faults in the gap between the two. If revoking fails,
+    /// the previous range is restored and the error returned.
+    pub(crate) fn protect_shared_region(
+        &mut self,
+        region_id: SharedRegionId,
+        writable: Option<WritableRange>,
+    ) -> Result<()> {
+        let range = self
+            .shared_ranges
+            .iter()
+            .find(|range| range.region_id == region_id)
+            .cloned()
+            .ok_or_else(|| {
+                WasmError::Runtime(format!(
+                    "shared region {} not mapped in this memory",
+                    region_id.raw()
+                ))
+            })?;
+        if range.prot != RegionProt::ReadOnly {
+            return Err(WasmError::Runtime(format!(
+                "shared region {} is mapped read-write: it has no writable range to change",
+                region_id.raw()
+            )));
+        }
+        if let Some(writable) = &writable {
+            check_writable_range(writable, range.len as usize)?;
+        }
+
+        let read_write = libc::PROT_READ | libc::PROT_WRITE;
+        let byte_offset = (range.page_offset as usize) * PAGE_SIZE_BYTES as usize;
+        // SAFETY: the range lies within the reserved address range, mapped
+        // for `range.len` bytes.
+        let base = unsafe { self.ptr.add(byte_offset) };
+        // Every range the closure receives was validated to lie within the
+        // mapping, so its pointers are within it too.
+        let revoke = |(from, to): (u32, u32)| {
+            // SAFETY: see above.
+            unsafe {
+                if to > from {
+                    mprotect_range(
+                        base.add(from as usize),
+                        (to - from) as usize,
+                        libc::PROT_READ,
+                    )
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        // SAFETY: `writable` was validated against the mapping above.
+        unsafe {
+            if let Some(new) = &writable {
+                mprotect_range(base.add(new.start as usize), writable_len(new), read_write)?;
+            }
+            let revoked = match &range.writable {
+                // Nothing was writable before: the new range, if any, is
+                // already in place.
+                None => Ok(()),
+                // The new range is written first, so only the pages of the
+                // previous range that it does not keep are revoked here.
+                Some(previous) => {
+                    let (new_start, new_end) = writable
+                        .as_ref()
+                        .map_or((previous.end, previous.end), |new| (new.start, new.end));
+                    revoke((previous.start, previous.end.min(new_start)))
+                        .and_then(|()| revoke((previous.start.max(new_end), previous.end)))
+                }
+            };
+            if let Err(error) = revoked {
+                // Restore the previous range as best as possible, so the
+                // recorded range keeps describing the mapping.
+                drop(match &range.writable {
+                    None => Ok(()),
+                    Some(previous) => mprotect_range(base, range.len as usize, libc::PROT_READ)
+                        .and_then(|()| {
+                            mprotect_range(
+                                base.add(previous.start as usize),
+                                writable_len(previous),
+                                read_write,
+                            )
+                        }),
+                });
+                return Err(error);
+            }
+        }
+
+        if let Some(range) = self
+            .shared_ranges
+            .iter_mut()
+            .find(|range| range.region_id == region_id)
+        {
+            range.writable = writable;
+        }
         Ok(())
     }
 }
@@ -885,6 +1013,39 @@ fn mprotect_range(ptr: *mut u8, len: usize, prot: i32) -> std::result::Result<()
         return Err(WasmError::Runtime(format!(
             "mprotect failed: {}",
             std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+/// The length in bytes of a writable range.
+fn writable_len(writable: &Range<u32>) -> usize {
+    (writable.end - writable.start) as usize
+}
+
+/// Validates a caller-named writable range of a shared mapping of
+/// `region_len` bytes.
+///
+/// The range must be non-empty, lie inside the mapping, and have both of its
+/// ends on host page boundaries: page protection cannot be applied more
+/// finely than [`os_page_size`], and rounding a range silently would make a
+/// wider range writable than the caller named.
+fn check_writable_range(writable: &Range<u32>, region_len: usize) -> Result<()> {
+    let page = os_page_size() as u64;
+    let (start, end) = (u64::from(writable.start), u64::from(writable.end));
+    if start >= end {
+        return Err(WasmError::Runtime(
+            "the writable range of a shared region is empty".to_string(),
+        ));
+    }
+    if start % page != 0 || end % page != 0 {
+        return Err(WasmError::Runtime(format!(
+            "writable range [{start}, {end}) of a shared region is not aligned to the host page size {page}"
+        )));
+    }
+    if end > region_len as u64 {
+        return Err(WasmError::Runtime(format!(
+            "writable range [{start}, {end}) is out of range for shared region of {region_len} bytes"
         )));
     }
     Ok(())

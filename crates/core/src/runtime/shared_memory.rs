@@ -11,7 +11,7 @@ use std::{
 use parking_lot::{Condvar, Mutex as ParkingMutex, RwLock};
 
 use crate::{
-    memory::{PAGE_SIZE_BYTES, RegionProt},
+    memory::{PAGE_SIZE_BYTES, RegionProt, WritableRange},
     runtime::{Memory, Result, WasmError, os_wake},
 };
 
@@ -618,7 +618,7 @@ impl SharedMemoryRegistry {
         memory: &mut Memory,
         region_id: SharedRegionId,
         prot: RegionProt,
-        reader_slot: Option<u32>,
+        writable: Option<WritableRange>,
     ) -> Result<u32> {
         let region = self.region(region_id)?;
 
@@ -627,7 +627,7 @@ impl SharedMemoryRegistry {
             region.len,
             region_id,
             prot,
-            reader_slot,
+            writable,
             region.ptr,
             region.waiters_arc(),
         )?;

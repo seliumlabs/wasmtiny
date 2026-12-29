@@ -12,7 +12,7 @@ use parking_lot::Mutex as ParkingMutex;
 
 use crate::{
     loader::{BinaryReader, MAX_TABLE_MIN},
-    memory::RegionProt,
+    memory::{RegionProt, WritableRange},
 };
 
 /// Type alias for a shared (thread-safe) global reference.
@@ -785,7 +785,7 @@ impl Instance {
         &mut self,
         region_id: SharedRegionId,
         prot: RegionProt,
-        reader_slot: Option<u32>,
+        writable: Option<WritableRange>,
     ) -> Result<u32> {
         let memory = self
             .memories
@@ -793,12 +793,34 @@ impl Instance {
             .ok_or_else(|| WasmError::Runtime("no memory to attach shared region to".to_string()))?
             .clone();
         let mut mem = memory.lock().map_err(poisoned_lock)?;
-        let page_offset =
-            self.shared_memory
-                .lock()
-                .attach_region(&mut mem, region_id, prot, reader_slot)?;
+        let page_offset = self
+            .shared_memory
+            .lock()
+            .attach_region(&mut mem, region_id, prot, writable)?;
         self.attached_regions.push(region_id);
         Ok(page_offset)
+    }
+
+    /// Changes which bytes of an attached read-only shared region this
+    /// instance's memory may write, in place.
+    ///
+    /// Returns an error if the region is not attached to this instance.
+    pub fn protect_shared_region(
+        &mut self,
+        region_id: SharedRegionId,
+        writable: Option<WritableRange>,
+    ) -> Result<()> {
+        let memory = self
+            .memories
+            .first()
+            .ok_or_else(|| {
+                WasmError::Runtime("no memory to protect a shared region in".to_string())
+            })?
+            .clone();
+        memory
+            .lock()
+            .map_err(poisoned_lock)?
+            .protect_shared_region(region_id, writable)
     }
 
     /// Detaches a shared region from this instance's memory.
@@ -1596,6 +1618,7 @@ fn validate_values(values: &[WasmValue], expected: &[ValType], kind: &str) -> Re
 mod tests {
     use super::*;
     use crate::memory::PAGE_SIZE_BYTES;
+    use crate::os_page_size;
     use crate::runtime::{
         Func, GlobalType, Import, Limits, MemoryType, TableType, TrapCode, ValType,
     };
@@ -2082,48 +2105,240 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn test_reader_slot_write_protection() {
-        use crate::memory::RegionProt;
-
+    /// An instance with one memory and a freshly allocated shared region of
+    /// `region_bytes`, attached read-only with the given writable range.
+    /// Returns the instance and the byte offset the region is mapped at.
+    fn instance_with_read_only_region(
+        region_bytes: usize,
+        writable: Option<WritableRange>,
+    ) -> (Instance, u32) {
         let store = Arc::new(Mutex::new(Store::new()));
         let module = Arc::new(module_with_memory());
         let mut instance = Instance::new_with_store(module, store.clone()).unwrap();
 
-        // Allocate a 2-page shared region standalone
         let region_id = store
             .lock()
             .unwrap()
-            .allocate_shared_region(2 * PAGE_SIZE_BYTES)
+            .allocate_shared_region(region_bytes as u32)
             .unwrap();
-
-        // Attach with ReadOnly protection and reader_slot = 1
-        // This means page 1 is writable, page 0 is read-only
         let page_offset = instance
-            .attach_shared_region(region_id, RegionProt::ReadOnly, Some(1))
+            .attach_shared_region(region_id, RegionProt::ReadOnly, writable)
             .unwrap();
+        (instance, page_offset * PAGE_SIZE_BYTES)
+    }
 
-        // Get the memory to test writes
+    /// One host page inside a two-wasm-page region, aligned to the host page
+    /// size and narrower than a wasm page whenever the two differ.
+    fn one_host_page() -> WritableRange {
+        let page = os_page_size() as u32;
+        // Start of the second host page: any power-of-two host page size
+        // divides the 64 KiB wasm page.
+        page..2 * page
+    }
+
+    #[test]
+    fn writable_range_is_the_only_writable_part_of_a_read_only_mapping() {
+        let region_bytes = 2 * PAGE_SIZE_BYTES as usize;
+        let writable = one_host_page();
+        let (instance, base) = instance_with_read_only_region(region_bytes, Some(writable.clone()));
         let memory = instance.memory(0).unwrap().clone();
         let mut mem = memory.lock().unwrap();
 
-        // Calculate byte offsets
-        let page0_offset = page_offset * PAGE_SIZE_BYTES;
-        let page1_offset = (page_offset + 1) * PAGE_SIZE_BYTES;
+        fn traps(mem: &mut Memory, offset: u32) -> bool {
+            matches!(
+                mem.write_u32(offset, 1),
+                Err(WasmError::Trap(TrapCode::MemoryOutOfBounds))
+            )
+        }
+        let writable_at = |offset: u32| base + offset;
 
-        // Writing to page 1 (reader_slot) should succeed
-        mem.write_u32(page1_offset, 0xDEAD_BEEF).unwrap();
-        assert_eq!(mem.read_u32(page1_offset).unwrap(), 0xDEAD_BEEF);
+        // The punch: a store inside the range succeeds and is readable back.
+        mem.write_u32(writable_at(writable.start), 0xDEAD_BEEF)
+            .unwrap();
+        assert_eq!(
+            mem.read_u32(writable_at(writable.start)).unwrap(),
+            0xDEAD_BEEF
+        );
+        let last = writable.end - 4;
+        mem.write_u32(writable_at(last), 0xCAFEBABE).unwrap();
 
-        // Writing to page 0 (read-only) should fail with MemoryOutOfBounds
-        let result = mem.write_u32(page0_offset, 0xCAFEBABE);
+        // A store anywhere else in the mapping traps, on either side of the
+        // range and even in the same wasm page as its start.
+        assert!(traps(&mut mem, writable_at(0)));
+        assert!(traps(&mut mem, writable_at(writable.start - 4)));
+        assert!(traps(&mut mem, writable_at(writable.end)));
+        assert!(traps(&mut mem, writable_at(region_bytes as u32 - 4)));
+        // A store straddling the range's end is not inside it.
+        assert!(traps(&mut mem, writable_at(writable.end - 2)));
+        // Reading outside the range still works: the mapping is read-only.
+        assert_eq!(mem.read_u32(0).unwrap(), 0);
+        assert_eq!(mem.read_u32(writable_at(writable.end)).unwrap(), 0);
+    }
+
+    #[test]
+    fn an_invalid_writable_range_is_refused_and_maps_nothing() {
+        use crate::memory::RegionProt;
+
+        let region_bytes = 2 * PAGE_SIZE_BYTES as usize;
+        let page = os_page_size() as u32;
+        for invalid in [
+            // Not aligned to a host page at either end.
+            4..page,
+            0..page + 4,
+            // Empty.
+            page..page,
+            // Beyond the region.
+            0..region_bytes as u32 + page,
+            region_bytes as u32..region_bytes as u32 + page,
+        ] {
+            let store = Arc::new(Mutex::new(Store::new()));
+            let module = Arc::new(module_with_memory());
+            let mut instance = Instance::new_with_store(module, store.clone()).unwrap();
+            let region_id = store
+                .lock()
+                .unwrap()
+                .allocate_shared_region(region_bytes as u32)
+                .unwrap();
+
+            let refused = instance.attach_shared_region(
+                region_id,
+                RegionProt::ReadOnly,
+                Some(invalid.clone()),
+            );
+            assert!(
+                refused.is_err(),
+                "writable range {invalid:?} must be refused"
+            );
+            assert!(
+                instance
+                    .memory(0)
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .shared_ranges()
+                    .is_empty(),
+                "a refused range must map nothing"
+            );
+
+            // The region is untouched, so the same instance can attach it
+            // with a valid range.
+            instance
+                .attach_shared_region(region_id, RegionProt::ReadOnly, Some(one_host_page()))
+                .unwrap();
+        }
+
+        // A writable range means nothing on a read-write mapping.
+        let store = Arc::new(Mutex::new(Store::new()));
+        let module = Arc::new(module_with_memory());
+        let mut instance = Instance::new_with_store(module, store.clone()).unwrap();
+        let region_id = store
+            .lock()
+            .unwrap()
+            .allocate_shared_region(region_bytes as u32)
+            .unwrap();
+        assert!(
+            instance
+                .attach_shared_region(region_id, RegionProt::ReadWrite, Some(one_host_page()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn protection_of_a_mapped_region_changes_in_place() {
+        use crate::memory::RegionProt;
+
+        let region_bytes = 2 * PAGE_SIZE_BYTES as usize;
+        let (mut instance, base) = instance_with_read_only_region(region_bytes, None);
+        let region_id = instance.memory(0).unwrap().lock().unwrap().shared_ranges()[0].region_id;
+        let memory = instance.memory(0).unwrap().clone();
+        let first = one_host_page();
+        let page = os_page_size() as u32;
+        let second = 2 * page..3 * page;
+
+        // Weak: nothing in the mapping is writable.
         assert!(matches!(
-            result,
+            memory.lock().unwrap().write_u32(base + first.start, 1),
             Err(WasmError::Trap(TrapCode::MemoryOutOfBounds))
         ));
 
-        // Reading from page 0 should still work (PROT_READ)
-        assert_eq!(mem.read_u32(page0_offset).unwrap(), 0);
+        // A later upgrade re-protects in place, without a re-attach.
+        instance
+            .protect_shared_region(region_id, Some(first.clone()))
+            .unwrap();
+        memory
+            .lock()
+            .unwrap()
+            .write_u32(base + first.start, 0xDEAD_BEEF)
+            .unwrap();
+        assert!(matches!(
+            memory.lock().unwrap().write_u32(base + second.start, 1),
+            Err(WasmError::Trap(TrapCode::MemoryOutOfBounds))
+        ));
+
+        // Strength moves to another range: the new one is writable and the
+        // old one is read-only again.
+        instance
+            .protect_shared_region(region_id, Some(second.clone()))
+            .unwrap();
+        memory
+            .lock()
+            .unwrap()
+            .write_u32(base + second.start, 0xCAFEBABE)
+            .unwrap();
+        assert!(matches!(
+            memory.lock().unwrap().write_u32(base + first.start, 2),
+            Err(WasmError::Trap(TrapCode::MemoryOutOfBounds))
+        ));
+
+        // A refused change leaves the current protection in place.
+        assert!(
+            instance
+                .protect_shared_region(region_id, Some(4..page))
+                .is_err(),
+            "an unaligned range must be refused"
+        );
+        memory
+            .lock()
+            .unwrap()
+            .write_u32(base + second.start, 0xFEED_FACE)
+            .unwrap();
+        assert!(matches!(
+            memory.lock().unwrap().write_u32(base + first.start, 3),
+            Err(WasmError::Trap(TrapCode::MemoryOutOfBounds))
+        ));
+
+        // A downgrade releases the last writable range.
+        instance.protect_shared_region(region_id, None).unwrap();
+        assert!(matches!(
+            memory.lock().unwrap().write_u32(base + second.start, 4),
+            Err(WasmError::Trap(TrapCode::MemoryOutOfBounds))
+        ));
+        // ... and the mapping can be upgraded again afterwards.
+        instance
+            .protect_shared_region(region_id, Some(first.clone()))
+            .unwrap();
+        memory
+            .lock()
+            .unwrap()
+            .write_u32(base + first.start, 5)
+            .unwrap();
+
+        // A region that is not mapped, or one mapped read-write, has no
+        // writable range to change.
+        let unknown = SharedRegionId::from_raw(0xDEAD);
+        assert!(instance.protect_shared_region(unknown, None).is_err());
+        let store = Arc::new(Mutex::new(Store::new()));
+        let module = Arc::new(module_with_memory());
+        let mut owner = Instance::new_with_store(module, store.clone()).unwrap();
+        let owned = store
+            .lock()
+            .unwrap()
+            .allocate_shared_region(region_bytes as u32)
+            .unwrap();
+        owner
+            .attach_shared_region(owned, RegionProt::ReadWrite, None)
+            .unwrap();
+        assert!(owner.protect_shared_region(owned, None).is_err());
     }
 
     #[test]

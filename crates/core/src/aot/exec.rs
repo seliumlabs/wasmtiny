@@ -20,7 +20,7 @@ use super::{
 use parking_lot::Mutex as ParkingMutex;
 
 use crate::{
-    memory::RegionProt,
+    memory::{RegionProt, WritableRange},
     runtime::{
         DataKind, ElemKind, ExportKind, ExportType, FunctionType, Global, GlobalType, HostCaller,
         HostFunc, ImportKind, InstanceMeter, InstanceStats, Memory, MeterCells, NumType, RefType,
@@ -929,21 +929,39 @@ impl AotInstance {
         &self,
         region_id: SharedRegionId,
         prot: RegionProt,
-        reader_slot: Option<u32>,
+        writable: Option<WritableRange>,
     ) -> Result<u32> {
         let memory = self._memories.first().cloned().ok_or_else(|| {
             WasmError::Runtime("no memory to attach shared region to".to_string())
         })?;
         let mut mem = memory.lock().map_err(|_| poisoned_lock())?;
-        let page_offset =
-            self._shared_memory
-                .lock()
-                .attach_region(&mut mem, region_id, prot, reader_slot)?;
+        let page_offset = self
+            ._shared_memory
+            .lock()
+            .attach_region(&mut mem, region_id, prot, writable)?;
         self._attached_regions
             .lock()
             .map_err(|_| poisoned_lock())?
             .push(region_id);
         Ok(page_offset)
+    }
+
+    /// Changes which bytes of an attached read-only shared region this
+    /// instance's memory may write, in place.
+    ///
+    /// Safe to call while the worker pool is executing: it takes only the
+    /// memory lock, and the protection change itself is applied by the kernel
+    /// to every thread at once.
+    pub fn protect_shared_region(
+        &self,
+        region_id: SharedRegionId,
+        writable: Option<WritableRange>,
+    ) -> Result<()> {
+        let memory = self._memories.first().cloned().ok_or_else(|| {
+            WasmError::Runtime("no memory to protect a shared region in".to_string())
+        })?;
+        let mut mem = memory.lock().map_err(|_| poisoned_lock())?;
+        mem.protect_shared_region(region_id, writable)
     }
 
     /// Detaches a shared region from this instance's first memory.

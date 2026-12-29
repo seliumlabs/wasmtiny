@@ -23,7 +23,7 @@ use std::{
 
 use crate::{
     engine::runtime::{Engine, Export},
-    memory::RegionProt,
+    memory::{RegionProt, WritableRange},
     runtime::{
         FunctionType, HostFunc, Memory, Result, SharedRegionId, Store, WasmError, WasmValue,
     },
@@ -186,13 +186,28 @@ impl WasmApplication {
         module_idx: u32,
         region_id: SharedRegionId,
         prot: RegionProt,
-        reader_slot: Option<u32>,
+        writable: Option<WritableRange>,
     ) -> Result<u32> {
         let module = self
             .runtime
             .get_module_mut(module_idx)
             .ok_or_else(|| WasmError::Runtime(format!("module {} not found", module_idx)))?;
-        module.attach_shared_region(region_id, prot, reader_slot)
+        module.attach_shared_region(region_id, prot, writable)
+    }
+
+    /// Changes which bytes of an attached read-only shared region the module's
+    /// memory may write, in place.
+    pub fn protect_shared_region(
+        &mut self,
+        module_idx: u32,
+        region_id: SharedRegionId,
+        writable: Option<WritableRange>,
+    ) -> Result<()> {
+        let module = self
+            .runtime
+            .get_module_mut(module_idx)
+            .ok_or_else(|| WasmError::Runtime(format!("module {} not found", module_idx)))?;
+        module.protect_shared_region(region_id, writable)
     }
 
     /// Detaches a shared region from the module's memory.

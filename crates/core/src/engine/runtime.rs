@@ -10,7 +10,7 @@ use parking_lot::Mutex as ParkingMutex;
 use crate::{
     interpreter::Interpreter,
     loader::MAX_TABLE_MIN,
-    memory::RegionProt,
+    memory::{RegionProt, WritableRange},
     runtime::{
         Extern, FunctionType, Global, HostCaller, HostFunc, ImportKind, Instance, Memory, Module,
         Result, SharedMemory, SharedMemoryRegistry, SharedRegionId, SharedTable, Table, WasmError,
@@ -446,7 +446,7 @@ impl LoadedModule {
         &mut self,
         region_id: SharedRegionId,
         prot: RegionProt,
-        reader_slot: Option<u32>,
+        writable: Option<WritableRange>,
     ) -> Result<u32> {
         self.ensure_jit_inactive_for_external_mutation()?;
         let memory = self.memories.first().ok_or_else(|| {
@@ -456,9 +456,24 @@ impl LoadedModule {
         let page_offset =
             self.shared_memory
                 .lock()
-                .attach_region(&mut memory, region_id, prot, reader_slot)?;
+                .attach_region(&mut memory, region_id, prot, writable)?;
         self.attached_regions.push(region_id);
         Ok(page_offset)
+    }
+
+    /// Changes which bytes of an attached read-only shared region this module's
+    /// memory may write, in place.
+    pub fn protect_shared_region(
+        &mut self,
+        region_id: SharedRegionId,
+        writable: Option<WritableRange>,
+    ) -> Result<()> {
+        self.ensure_jit_inactive_for_external_mutation()?;
+        let memory = self.memories.first().ok_or_else(|| {
+            WasmError::Runtime("no memory to protect a shared region in".to_string())
+        })?;
+        let mut memory = memory.lock().map_err(poisoned_lock)?;
+        memory.protect_shared_region(region_id, writable)
     }
 
     /// Detaches a shared region from this module's memory.

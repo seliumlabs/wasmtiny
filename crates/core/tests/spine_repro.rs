@@ -68,6 +68,154 @@ fn bulk_memory_instructions_execute() {
     assert_eq!(results, vec![WasmValue::I32(9)]);
 }
 
+/// `memory.copy` reads its source and writes its destination, and only the
+/// destination needs to be writable. A read-only shared region with one
+/// writable page is a legitimate source from either page, is a destination
+/// only within its writable page, and traps otherwise. The interpreter never
+/// asks whether a source can be written; the AOT path agrees with it. Selium
+/// reads every table and topic view through such a copy, so a divergence
+/// here traps every read-only viewer on the worker pool.
+#[test]
+fn memory_copy_reads_from_a_read_only_shared_region() {
+    use wasmtiny::{
+        RegionProt,
+        aot::{AotExtern, AotInstance, AotLoader, AotStore},
+    };
+    use wasmtiny_aotc::{CompilerConfig, compile_artifact};
+
+    /// A wasm page, the unit a region is mapped in.
+    const PAGE_BYTES: usize = 64 * 1024;
+    /// The 32-bit word the region is seeded with, little-endian: `0x0707_0707`.
+    const SEEDED: i32 = 0x0707_0707;
+
+    let wat = r#"
+    (module
+        (memory 1)
+        (func (export "copy_from") (param i32 i32) (result i32)
+            ;; copy `len` bytes from `src` to address 0, then read them back
+            i32.const 0
+            local.get 0
+            local.get 1
+            memory.copy
+            i32.const 0
+            i32.load)
+        (func (export "copy_to") (param i32 i32)
+            ;; copy `len` bytes from address 0 to `dst`
+            local.get 0
+            i32.const 0
+            local.get 1
+            memory.copy))
+    "#;
+    let module = wat::parse_str(wat).expect("compile wat");
+
+    /// Checks the contract against one engine's view of the region: `base`
+    /// is where the region is mapped, and `base + PAGE_BYTES` its writable
+    /// page.
+    fn assert_contract(
+        base: u32,
+        copy_from: &dyn Fn(i32, i32) -> Result<Vec<WasmValue>, wasmtiny::WasmError>,
+        copy_to: &dyn Fn(i32, i32) -> Result<Vec<WasmValue>, wasmtiny::WasmError>,
+    ) {
+        let word = |value: i32| vec![WasmValue::I32(value)];
+        assert_eq!(
+            copy_from(base as i32, 8).expect("a read-only page is a source"),
+            word(SEEDED),
+            "the bytes come through unchanged"
+        );
+        assert!(
+            copy_to(base as i32, 8).is_err(),
+            "the read-only page is no destination"
+        );
+        let writable = base + PAGE_BYTES as u32;
+        copy_to(writable as i32, 8).expect("the writable page is a destination");
+        assert_eq!(
+            copy_from(writable as i32, 8).expect("the writable page is a source"),
+            word(SEEDED),
+            "what was copied in comes back out"
+        );
+    }
+
+    // The interpreter: the oracle.
+    {
+        let mut app = WasmApplication::new();
+        let idx = app.load_module_from_memory(&module).expect("load module");
+        app.instantiate(idx).expect("instantiate");
+        let page_bytes = u32::try_from(PAGE_BYTES).expect("page size fits u32");
+        let region = app
+            .allocate_shared_region_standalone(idx, 2 * page_bytes)
+            .expect("allocate region");
+        let base = app
+            .attach_shared_region(
+                idx,
+                region,
+                RegionProt::ReadOnly,
+                Some(page_bytes..2 * page_bytes),
+            )
+            .expect("attach read-only with one writable page")
+            * page_bytes;
+        app.write_shared_region(idx, region, 0, &[7_u8; 8])
+            .expect("host write into the region");
+        let app = std::sync::Mutex::new(app);
+        let copy_from = |src: i32, len: i32| {
+            app.lock().expect("app").call_function(
+                idx,
+                "copy_from",
+                &[WasmValue::I32(src), WasmValue::I32(len)],
+            )
+        };
+        let copy_to = |dst: i32, len: i32| {
+            app.lock().expect("app").call_function(
+                idx,
+                "copy_to",
+                &[WasmValue::I32(dst), WasmValue::I32(len)],
+            )
+        };
+        assert_contract(base, &copy_from, &copy_to);
+    }
+
+    // The AOT path: what a pooled guest runs on.
+    {
+        let artifact =
+            compile_artifact(&module, &CompilerConfig::host()).expect("compile artifact");
+        let loaded = AotLoader::new().load(&artifact).expect("load artifact");
+        let store = AotStore::shared();
+        let instance =
+            AotInstance::instantiate(&store, &loaded, &[] as &[(String, String, AotExtern)])
+                .expect("instantiate");
+        let page_bytes = u32::try_from(PAGE_BYTES).expect("page size fits u32");
+        let region = instance
+            .shared_memory_registry()
+            .lock()
+            .allocate_region_standalone(2 * page_bytes)
+            .expect("allocate region");
+        let base = instance
+            .attach_shared_region(
+                region,
+                RegionProt::ReadOnly,
+                Some(page_bytes..2 * page_bytes),
+            )
+            .expect("attach read-only with one writable page")
+            * page_bytes;
+        instance
+            .write_shared_region(region, 0, &[7_u8; 8])
+            .expect("host write into the region");
+        let instance = std::sync::Mutex::new(instance);
+        let copy_from = |src: i32, len: i32| {
+            instance
+                .lock()
+                .expect("instance")
+                .invoke_export("copy_from", &[WasmValue::I32(src), WasmValue::I32(len)])
+        };
+        let copy_to = |dst: i32, len: i32| {
+            instance
+                .lock()
+                .expect("instance")
+                .invoke_export("copy_to", &[WasmValue::I32(dst), WasmValue::I32(len)])
+        };
+        assert_contract(base, &copy_from, &copy_to);
+    }
+}
+
 /// A module that calls a host import through a direct import call and via
 /// `call_indirect` through a funcref table, then returns from a nested call.
 #[test]

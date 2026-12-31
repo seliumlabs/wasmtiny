@@ -1554,7 +1554,8 @@ unsafe extern "C" fn atomic_wait64(
     }
 }
 
-/// Bounds-checks owned/shared access for a bulk-memory range.
+/// Bounds-checks a bulk-memory range that is written: readable, and not in
+/// a read-only shared range outside its writable bytes.
 fn check_memory_range(memory: &Memory, addr: u32, len: u32) -> Result<()> {
     let end = addr.checked_add(len).ok_or_else(oob_trap)?;
     if !memory.is_valid_access(addr, len as usize)? {
@@ -1773,7 +1774,13 @@ fn memory_copy_impl(
     if Arc::ptr_eq(&dst_mem, &src_mem) {
         let mut memory = dst_mem.lock().map_err(|_| poisoned_lock())?;
         check_memory_range(&memory, dst, len)?;
-        check_memory_range(&memory, src, len)?;
+        // The source is read, never written, so only readability is asked of
+        // it: a read-only shared region is a legitimate source, as it is on
+        // the interpreter and on the cross-memory path below. Asking for
+        // writability here trapped every bulk read from a read-only mapping.
+        if !memory.is_valid_access(src, len as usize)? {
+            return Err(oob_trap());
+        }
         if src < dst {
             let mut remaining = len;
             while remaining > 0 {

@@ -216,6 +216,149 @@ fn memory_copy_reads_from_a_read_only_shared_region() {
     }
 }
 
+/// A store into a read-only shared region traps outside the one writable
+/// range and succeeds inside it, on both engines, while a load anywhere in
+/// the region succeeds: the per-page protection a strong reader's cursor
+/// page depends on. The interpreter enforces it with its write check, and
+/// the AOT path with the page tables, each surfacing the same trap.
+#[test]
+fn a_store_outside_the_writable_range_traps_on_both_engines() {
+    use wasmtiny::{
+        RegionProt, TrapCode, WasmValue,
+        aot::{AotExtern, AotInstance, AotLoader, AotStore},
+        runtime::WasmError,
+    };
+    use wasmtiny_aotc::{CompilerConfig, compile_artifact};
+
+    /// A wasm page, the unit a region is mapped in.
+    const PAGE_BYTES: usize = 64 * 1024;
+
+    let wat = r#"
+    (module
+        (memory 1)
+        (func (export "store") (param i32 i32)
+            (i32.store (local.get 0) (local.get 1)))
+        (func (export "load") (param i32) (result i32)
+            (i32.load (local.get 0))))
+    "#;
+    let module = wat::parse_str(wat).expect("compile wat");
+
+    fn traps_out_of_bounds(result: Result<(), WasmError>) -> bool {
+        matches!(result, Err(WasmError::Trap(TrapCode::MemoryOutOfBounds)))
+    }
+
+    /// The contract against one engine: `base` is where the region is
+    /// mapped and `base + PAGE_BYTES` its one writable page.
+    fn assert_contract(
+        base: i32,
+        store: &dyn Fn(i32, i32) -> Result<(), WasmError>,
+        load: &dyn Fn(i32) -> Result<i32, WasmError>,
+    ) {
+        for offset in [0_i32, 8, PAGE_BYTES as i32 / 2, PAGE_BYTES as i32 - 4] {
+            assert!(
+                traps_out_of_bounds(store(base + offset, 1)),
+                "a store into the read-only page at +{offset} traps"
+            );
+        }
+        assert_eq!(
+            load(base).expect("a load from the read-only page succeeds"),
+            0
+        );
+        store(base + PAGE_BYTES as i32, 7).expect("a store into the writable page succeeds");
+        assert_eq!(load(base + PAGE_BYTES as i32).expect("load"), 7);
+        store(base + 2 * PAGE_BYTES as i32 - 4, 9).expect("the writable page's last word");
+        assert_eq!(load(base + 2 * PAGE_BYTES as i32 - 4).expect("load"), 9);
+    }
+
+    // The interpreter: the oracle.
+    {
+        let mut app = WasmApplication::new();
+        let idx = app.load_module_from_memory(&module).expect("load module");
+        app.instantiate(idx).expect("instantiate");
+        let page_bytes = u32::try_from(PAGE_BYTES).expect("page size fits u32");
+        let region = app
+            .allocate_shared_region_standalone(idx, 2 * page_bytes)
+            .expect("allocate region");
+        let base = app
+            .attach_shared_region(
+                idx,
+                region,
+                RegionProt::ReadOnly,
+                Some(page_bytes..2 * page_bytes),
+            )
+            .expect("attach read-only with one writable page")
+            * page_bytes;
+        let app = std::sync::Mutex::new(app);
+        let store = |address: i32, value: i32| {
+            app.lock()
+                .expect("app")
+                .call_function(
+                    idx,
+                    "store",
+                    &[WasmValue::I32(address), WasmValue::I32(value)],
+                )
+                .map(|_| ())
+        };
+        let load = |address: i32| {
+            app.lock()
+                .expect("app")
+                .call_function(idx, "load", &[WasmValue::I32(address)])
+                .and_then(|results| match results.as_slice() {
+                    [WasmValue::I32(value)] => Ok(*value),
+                    other => Err(WasmError::Runtime(format!("one i32, not {other:?}"))),
+                })
+        };
+        assert_contract(base as i32, &store, &load);
+    }
+
+    // The AOT path: what a pooled guest runs on.
+    {
+        let artifact =
+            compile_artifact(&module, &CompilerConfig::host()).expect("compile artifact");
+        let loaded = AotLoader::new().load(&artifact).expect("load artifact");
+        let store_engine = AotStore::shared();
+        let instance = AotInstance::instantiate(
+            &store_engine,
+            &loaded,
+            &[] as &[(String, String, AotExtern)],
+        )
+        .expect("instantiate");
+        let page_bytes = u32::try_from(PAGE_BYTES).expect("page size fits u32");
+        let region = instance
+            .shared_memory_registry()
+            .lock()
+            .allocate_region_standalone(2 * page_bytes)
+            .expect("allocate region");
+        let base = instance
+            .attach_shared_region(
+                region,
+                RegionProt::ReadOnly,
+                Some(page_bytes..2 * page_bytes),
+            )
+            .expect("attach read-only with one writable page")
+            * page_bytes;
+        let instance = std::sync::Mutex::new(instance);
+        let store = |address: i32, value: i32| {
+            instance
+                .lock()
+                .expect("instance")
+                .invoke_export("store", &[WasmValue::I32(address), WasmValue::I32(value)])
+                .map(|_| ())
+        };
+        let load = |address: i32| {
+            instance
+                .lock()
+                .expect("instance")
+                .invoke_export("load", &[WasmValue::I32(address)])
+                .and_then(|results| match results.as_slice() {
+                    [WasmValue::I32(value)] => Ok(*value),
+                    other => Err(WasmError::Runtime(format!("one i32, not {other:?}"))),
+                })
+        };
+        assert_contract(base as i32, &store, &load);
+    }
+}
+
 /// A module that calls a host import through a direct import call and via
 /// `call_indirect` through a funcref table, then returns from a nested call.
 #[test]
